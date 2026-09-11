@@ -345,3 +345,13 @@
   outline: 2px solid var(--dsw-alias-brand-primary);
   outline-offset: 1px;
 }
+
+
+/* ── toast queue seat (shell.overlay) ──────────────────────────────────── */
+
+/* The frame's floating layer is click-through; the queue owns no pixels of its
+   own, because each Toast portals itself to the body. Keeping the container
+   inert guarantees the seat can never swallow a click meant for the app. */
+.dsmToastLayer {
+  pointer-events: none;
+}

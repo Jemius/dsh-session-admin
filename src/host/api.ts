@@ -5,8 +5,7 @@
  * inside the caller's route handler, which already applied the trust fence.
  *
  * Deletion contract (the harness has no persistence deletion API, so this
- * plugin performs the documented out-of-band maintenance, mirroring the
- * ordering dsh-chat-manager validates):
+ * plugin performs the documented out-of-band maintenance):
  * - only ARCHIVED sessions are deletable from this surface,
  * - a session whose agent is actually RUNNING (an open, unfinished turn)
  *   refuses; an idle live session is retired from the in-memory store first,
@@ -15,17 +14,37 @@
  *   archive intact, so a broken delete can never resurrect the session,
  * - the workspace accounts, the projection cache row, and the archive-set id
  *   are all pruned so no stale reference survives the delete.
+ *
+ * HARNESS COMPATIBILITY (0.2.0). Three seams this file reads have moved or
+ * were never public, and each is now handled by a shape adapter instead of an
+ * assumed property, because a wrong assumption fails SILENTLY:
+ * 1. `sessionPersistence.list()` returns `{header, revision}[]` snapshots, not
+ *    `SessionHeader[]` — see {@link headerOfEntry}, which accepts both.
+ * 2. A live `Session` has no `events` member; turn state comes from the public
+ *    `snapshotEvents()` or the `turnBoundary` projection — see
+ *    {@link sessionHasOpenTurn}.
+ * 3. Session logs are generation-addressed (`session.v3.jsonl.zstd`) inside a
+ *    directory named by the ENCODED session id, so the delete safety check
+ *    validates the real naming instead of a stale `session.jsonl` inside a
+ *    `session-<id>` directory — see {@link assertSafeSessionArtifact}.
  */
 import { basename, dirname } from 'node:path'
 import { rm } from 'node:fs/promises'
 import type {
   ApiResult,
   ArchivedChatItem,
+  ExportCopy,
   ExportValue,
   HostContext,
+  LiveSessionLike,
   SessionHeaderLike,
+  SessionLocationLike,
+  SessionPersistenceLike,
+  SessionQueryLike,
+  SessionStoreInternalsLike,
   SessionStoreLike,
   SurfaceEventLike,
+  TitleObservationResultLike,
   TranscriptMessage,
   TranscriptValue,
 } from './types.ts'
@@ -44,6 +63,16 @@ export class ArchiveApiError extends Error {
 const MAX_TRANSCRIPT_EVENTS = 400
 const MAX_TEXT_CHARS = 8000
 const MAX_TOOL_INPUT_CHARS = 400
+
+/**
+ * Retries for the archive-set read-modify-write. The stock `archiveSession`
+ * serializes through the registry's own operation queue while this plugin
+ * cannot join it, so a concurrent archive can land between our read and our
+ * write; verification plus a bounded retry absorbs that window.
+ */
+const MAX_ARCHIVE_WRITE_ATTEMPTS = 5
+
+/* ── text helpers ──────────────────────────────────────────────────────── */
 
 /** Cap a string for the wire; returns `''` for non-strings. */
 function capText(value: unknown, max = MAX_TEXT_CHARS): string {
@@ -148,6 +177,8 @@ function toolResultText(data: Record<string, unknown>): string {
   }
 }
 
+/* ── transcript mapping ────────────────────────────────────────────────── */
+
 /** Map one surface event to a transcript row, or undefined for boundaries.
  *  Exported for unit tests.
  *  Event data shapes (dsh-session types): `user/message` carries the
@@ -197,11 +228,10 @@ export function collectToolCallNames(event: SurfaceEventLike, callNames: Map<str
   }
 }
 
-/** Whether a live session has an OPEN turn — the only state that means the
- *  session is genuinely in use (its agent is executing). A session that was
- *  merely opened/archived is idle. */
-export function sessionHasOpenTurn(session: { events?: readonly { type: string }[] }): boolean {
-  const events = session.events
+/* ── live-session turn state ───────────────────────────────────────────── */
+
+/** Fold a session's event log into "is a turn still open?" (true = running). */
+function foldOpenTurn(events: readonly { type: string }[] | undefined): boolean {
   if (events === undefined || events.length === 0) return false
   for (let index = events.length - 1; index >= 0; index--) {
     const type = events[index].type
@@ -211,41 +241,159 @@ export function sessionHasOpenTurn(session: { events?: readonly { type: string }
   return false
 }
 
+/** The `turnBoundary` projection slice, when the mounted composition has it. */
+export interface TurnBoundaryLike {
+  openTurnStartSeq: number | null
+}
+
+/**
+ * Whether a live session has an OPEN turn — the only state that means the
+ * session is genuinely in use (its agent is executing). A session that was
+ * merely opened/archived is idle.
+ *
+ * Reads, in order of preference:
+ * 1. the `turnBoundary` projection (the harness's own authority for this
+ *    question; `@deepseek-ai/dsh-agent-loop` mounts it in dsh-base),
+ * 2. the session's PUBLIC `snapshotEvents()` log snapshot,
+ * 3. a plain `events` member (tolerated for forward compatibility only).
+ *
+ * A previous revision read `session.events`, which no live `Session` exposes at
+ * this harness revision, so the running guard silently never fired.
+ *
+ * @param session - the live session, when one is loaded.
+ * @param boundary - its `turnBoundary` projection state, when available.
+ * @returns true when the newest turn boundary is an unmatched `turn/start`.
+ */
+export function sessionHasOpenTurn(
+  session: LiveSessionLike | undefined,
+  boundary?: TurnBoundaryLike | undefined,
+): boolean {
+  if (session === undefined) return false
+  if (boundary !== undefined) return boundary.openTurnStartSeq !== null
+  if (typeof session.snapshotEvents === 'function') return foldOpenTurn(session.snapshotEvents())
+  return foldOpenTurn(session.events)
+}
+
+/** The projection state for one live session, when the service is mounted. */
+function turnBoundaryOf(ctx: HostContext, session: LiveSessionLike): TurnBoundaryLike | undefined {
+  const projections = ctx.get('sessionProjections') as
+    | { stateOf?(session: unknown, key: string): unknown }
+    | undefined
+  if (typeof projections?.stateOf !== 'function') return undefined
+  try {
+    const state = projections.stateOf(session, 'turnBoundary') as TurnBoundaryLike | undefined
+    return state !== undefined && state !== null && typeof state.openTurnStartSeq !== 'undefined' ? state : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/* ── persistence + title seams ─────────────────────────────────────────── */
+
+/**
+ * Read one `sessionPersistence.list()` row as a header.
+ *
+ * The harness returns `{ header, revision, sizeBytes }` snapshots; this plugin
+ * was written against the older bare-header array. Accepting BOTH keeps the
+ * archive view working across that change instead of silently emptying it.
+ *
+ * @param entry - one listed row, of either shape.
+ * @returns the header, or undefined when no usable id is present.
+ */
+export function headerOfEntry(entry: unknown): SessionHeaderLike | undefined {
+  if (entry === null || typeof entry !== 'object') return undefined
+  const record = entry as Record<string, unknown>
+  const candidate = (record.header ?? record) as Record<string, unknown> | null
+  if (candidate === null || typeof candidate !== 'object') return undefined
+  return typeof candidate.id === 'string' && candidate.id !== ''
+    ? candidate as unknown as SessionHeaderLike
+    : undefined
+}
+
+/** Load every persisted header by id, tolerating either list() shape. */
+async function loadPersistedHeaders(
+  ctx: HostContext,
+  persistence: SessionPersistenceLike | undefined,
+): Promise<Map<string, SessionHeaderLike>> {
+  const headers = new Map<string, SessionHeaderLike>()
+  if (persistence === undefined) return headers
+  try {
+    for (const entry of await persistence.list()) {
+      const header = headerOfEntry(entry)
+      if (header !== undefined) headers.set(header.id, header)
+    }
+  } catch (error) {
+    ctx.logger.warn(`[dsh-session-admin] persistence list failed: ${String(error)}`)
+  }
+  return headers
+}
+
+/**
+ * Fold the latest title of every requested session. Uses the batch
+ * `readTitleSnapshots` (one corpus observation for the whole set) when the
+ * mounted query engine provides it, and falls back to per-id reads.
+ */
+async function readTitles(
+  ctx: HostContext,
+  query: SessionQueryLike | undefined,
+  sessionIds: readonly string[],
+): Promise<Map<string, string | null>> {
+  const titles = new Map<string, string | null>()
+  if (query === undefined || sessionIds.length === 0) return titles
+  if (typeof query.readTitleSnapshots === 'function') {
+    try {
+      const results: TitleObservationResultLike[] = await query.readTitleSnapshots(sessionIds)
+      for (const result of results) {
+        if (result.status === 'fulfilled') {
+          titles.set(String(result.sessionId), result.value.title?.title ?? null)
+        } else {
+          titles.set(String(result.sessionId), null)
+          ctx.logger.warn(`[dsh-session-admin] title read failed for ${String(result.sessionId)}: ${String(result.reason)}`)
+        }
+      }
+      return titles
+    } catch (error) {
+      ctx.logger.warn(`[dsh-session-admin] batch title read failed, falling back to per-session reads: ${String(error)}`)
+    }
+  }
+  for (const id of sessionIds) {
+    try {
+      titles.set(id, (await query.readTitle(id))?.title ?? null)
+    } catch (error) {
+      titles.set(id, null)
+      ctx.logger.warn(`[dsh-session-admin] title read failed for ${id}: ${String(error)}`)
+    }
+  }
+  return titles
+}
+
+/* ── archive listing ───────────────────────────────────────────────────── */
+
 /** Resolve the archived list from the registry's archive set, newest first.
  *  The `live` flag means the agent is genuinely RUNNING (open turn) — a
  *  session merely present in memory is idle and shows no status. */
 export async function listArchived(ctx: HostContext): Promise<ArchivedChatItem[]> {
   const archived = ctx.workspaceRegistry.archivedSessionIds.map(id => String(id))
   const sessions = ctx.get('sessions') as SessionStoreLike | undefined
-  const persistence = ctx.get('sessionPersistence') as { list(signal?: AbortSignal): Promise<SessionHeaderLike[]> } | undefined
-  const query = ctx.get('sessionQuery') as { readTitle(id: string): Promise<{ title: string } | undefined> } | undefined
+  const persistence = ctx.get('sessionPersistence') as SessionPersistenceLike | undefined
+  const query = ctx.get('sessionQuery') as SessionQueryLike | undefined
 
-  const headers = new Map<string, SessionHeaderLike>()
-  if (persistence !== undefined) {
-    try {
-      for (const header of await persistence.list()) headers.set(String(header.id), header)
-    } catch (error) {
-      ctx.logger.warn(`[dsh-session-admin] persistence list failed: ${String(error)}`)
-    }
-  }
+  const headers = await loadPersistedHeaders(ctx, persistence)
   for (const id of archived) {
     const live = sessions?.get(id)
     if (live !== undefined) headers.set(id, live.header)
   }
 
+  // A deleted (or unknown) id is pruned from the view rather than listed blank.
+  const known = archived.filter(id => headers.has(id))
+  const titles = await readTitles(ctx, query, known)
+
   const items: ArchivedChatItem[] = []
-  for (const id of archived) {
-    const header = headers.get(id)
-    if (header === undefined) continue // deleted (or unknown) id: pruned from the view
-    let title: string | null = null
-    if (query !== undefined) {
-      try {
-        title = (await query.readTitle(id))?.title ?? null
-      } catch (error) {
-        ctx.logger.warn(`[dsh-session-admin] title read failed for ${id}: ${String(error)}`)
-      }
-    }
-    const running = sessions?.get(id) !== undefined && sessionHasOpenTurn(sessions.get(id)!)
+  for (const id of known) {
+    const header = headers.get(id) as SessionHeaderLike
+    const live = sessions?.get(id)
+    const title = titles.get(id) ?? null
+    const running = live !== undefined && sessionHasOpenTurn(live, turnBoundaryOf(ctx, live))
     const cwd = header.cwd ?? null
     const cwdBase = cwd === null ? '' : (basename(cwd.replace(/[\\/]+$/, '')) || cwd)
     items.push({
@@ -263,7 +411,7 @@ export async function listArchived(ctx: HostContext): Promise<ArchivedChatItem[]
 
 /** Read one session's current surface as viewer-ready transcript rows. */
 export async function readTranscript(ctx: HostContext, sessionId: string): Promise<TranscriptValue> {
-  const query = ctx.get('sessionQuery') as { readSurface(id: string): Promise<{ session: SessionHeaderLike; events: SurfaceEventLike[] }>; readTitle(id: string): Promise<{ title: string } | undefined> } | undefined
+  const query = ctx.get('sessionQuery') as SessionQueryLike | undefined
   if (query === undefined) {
     throw new ArchiveApiError('unavailable', 'this deployment does not mount the session query service')
   }
@@ -297,16 +445,47 @@ export async function readTranscript(ctx: HostContext, sessionId: string): Promi
   }
 }
 
-/** Remove a session id from the durable archive set (the registry's own
- *  state write path — the domain write fans `host/archived-sessions-changed`
- *  to every browser, restoring the session to its workspace position). */
-async function unarchiveSession(ctx: HostContext, sessionId: string): Promise<void> {
+/* ── archive-set mutation (the only unarchive path) ────────────────────── */
+
+/**
+ * Per-registry write chains. The plugin's own archive-set writes are serialized
+ * so two concurrent restores cannot lose each other's update; the registry
+ * instance is the key so separate compositions never share a chain.
+ */
+const registryWriteTails = new WeakMap<object, Promise<unknown>>()
+
+/** Serialize one operation behind every earlier write for the same registry. */
+function serializeRegistryWrite<T>(registry: object, operation: () => Promise<T>): Promise<T> {
+  const tail = registryWriteTails.get(registry) ?? Promise.resolve()
+  const run = tail.then(operation, operation)
+  registryWriteTails.set(registry, run.then(() => undefined, () => undefined))
+  return run
+}
+
+/**
+ * Remove a session id from the durable archive set — the registry's own state
+ * write path, so the domain write fans `host/archived-sessions-changed` to
+ * every browser and the session returns to its workspace position.
+ *
+ * The harness exposes no public `unarchiveSession`, and the stock archive
+ * action writes through the registry's internal operation queue that this
+ * plugin cannot join, so the read-modify-write is (a) serialized against our
+ * own writes and (b) verified after commit, retrying on a lost update.
+ */
+async function removeFromArchiveSet(ctx: HostContext, sessionId: string): Promise<void> {
   const registry = ctx.workspaceRegistry
-  const state = registry.requireState()
-  if (!state.archivedSessionIds.some(id => String(id) === sessionId)) return
-  await registry.setState({
-    ...state,
-    archivedSessionIds: state.archivedSessionIds.filter(id => String(id) !== sessionId),
+  await serializeRegistryWrite(registry, async () => {
+    for (let attempt = 0; attempt < MAX_ARCHIVE_WRITE_ATTEMPTS; attempt += 1) {
+      const state = registry.requireState()
+      const current = state.archivedSessionIds
+      if (!current.some(id => String(id) === sessionId)) return
+      await registry.setState({
+        ...state,
+        archivedSessionIds: current.filter(id => String(id) !== sessionId),
+      })
+      if (!registry.requireState().archivedSessionIds.some(id => String(id) === sessionId)) return
+    }
+    throw new ArchiveApiError('conflict', 'the archive list kept changing under this operation; please retry')
   })
 }
 
@@ -315,20 +494,55 @@ export async function restoreArchived(ctx: HostContext, sessionId: string): Prom
   if (!ctx.workspaceRegistry.archivedSessionIds.some(id => String(id) === sessionId)) {
     throw new ArchiveApiError('not-archived', 'this session is not in the archive')
   }
-  await unarchiveSession(ctx, sessionId)
+  await removeFromArchiveSet(ctx, sessionId)
   return listArchived(ctx)
 }
 
-/** Build one export artifact for a session.
- *  - `jsonl`: every raw log event, one JSON object per line (byte-identical
- *    to the durable artifact's event stream, minus the storage encoding).
- *  - `markdown`: a human-readable transcript of the current surface. */
-export async function exportSession(ctx: HostContext, sessionId: string, format: 'markdown' | 'jsonl'): Promise<ExportValue> {
-  const query = ctx.get('sessionQuery') as {
-    readSession(id: string): Promise<{ session: SessionHeaderLike; events: SurfaceEventLike[] }>
-    readSurface(id: string): Promise<{ session: SessionHeaderLike; events: SurfaceEventLike[] }>
-    readTitle(id: string): Promise<{ title: string } | undefined>
-  } | undefined
+/* ── export ────────────────────────────────────────────────────────────── */
+
+/** Export copy for the locale the client reported (defaults to English). */
+const EXPORT_COPY: Record<'zh' | 'en', ExportCopy> = {
+  zh: {
+    user: '用户',
+    assistant: '助手',
+    toolCall: '调用工具',
+    toolResult: '工具结果',
+    toolError: '失败',
+    noOutput: '（无文本输出）',
+  },
+  en: {
+    user: 'User',
+    assistant: 'Assistant',
+    toolCall: 'Call tool',
+    toolResult: 'Tool result',
+    toolError: 'error',
+    noOutput: '(no text output)',
+  },
+}
+
+/**
+ * Select the export copy for one reported locale.
+ * @param locale - the client's active locale id, e.g. `zh-CN` or `en`.
+ * @returns the copy table to render headings with.
+ */
+export function exportCopyFor(locale: unknown): ExportCopy {
+  return typeof locale === 'string' && locale.toLowerCase().startsWith('zh') ? EXPORT_COPY.zh : EXPORT_COPY.en
+}
+
+/**
+ * Build one export artifact for a session.
+ * - `jsonl`: every raw log event, one JSON object per line (the durable event
+ *   stream minus its storage encoding) — the COMPLETE log.
+ * - `markdown`: a human-readable transcript of the current model surface
+ *   (post-compaction), which is what the viewer shows.
+ */
+export async function exportSession(
+  ctx: HostContext,
+  sessionId: string,
+  format: 'markdown' | 'jsonl',
+  locale?: unknown,
+): Promise<ExportValue> {
+  const query = ctx.get('sessionQuery') as SessionQueryLike | undefined
   if (query === undefined) {
     throw new ArchiveApiError('unavailable', 'this deployment does not mount the session query service')
   }
@@ -359,6 +573,7 @@ export async function exportSession(ctx: HostContext, sessionId: string, format:
     }
   }
 
+  const copy = exportCopyFor(locale)
   const surface = await query.readSurface(sessionId)
   const callNames = new Map<string, string>()
   for (const event of surface.events) collectToolCallNames(event, callNames)
@@ -375,17 +590,17 @@ export async function exportSession(ctx: HostContext, sessionId: string, format:
     const message = transcriptMessageOf(event, callNames)
     if (message === undefined) continue
     if (message.kind === 'user') {
-      lines.push('## 用户 / User')
+      lines.push(`## ${copy.user}`)
       lines.push(message.text)
     } else if (message.kind === 'assistant') {
-      lines.push('## 助手 / Assistant')
+      lines.push(`## ${copy.assistant}`)
       if (message.text !== '') lines.push(message.text)
       for (const call of message.toolCalls ?? []) {
-        lines.push(`> 调用工具 / tool: **${call.name}** ${call.inputText !== '' ? `\`${call.inputText}\`` : ''}`)
+        lines.push(`> ${copy.toolCall}: **${call.name}** ${call.inputText !== '' ? `\`${call.inputText}\`` : ''}`)
       }
     } else {
-      lines.push(`## 工具结果 / Tool result${message.toolName !== undefined ? ` · ${message.toolName}` : ''}${message.isError === true ? ' (error)' : ''}`)
-      lines.push(message.text === '' ? '_（无文本输出 / no text output）_' : message.text)
+      lines.push(`## ${copy.toolResult}${message.toolName !== undefined ? ` · ${message.toolName}` : ''}${message.isError === true ? ` · ${copy.toolError}` : ''}`)
+      lines.push(message.text === '' ? `_${copy.noOutput}_` : message.text)
     }
     lines.push('')
   }
@@ -396,28 +611,95 @@ export async function exportSession(ctx: HostContext, sessionId: string, format:
   }
 }
 
+/* ── permanent deletion ────────────────────────────────────────────────── */
+
 /**
- * Retire an IDLE live session from the in-memory store (defensive use of the
- * store's own detach primitive), so deleting its artifact cannot be undone by
- * a later flush from the leftover object. `session/disposed` lets the
- * persistence coordinator drain and release its per-id state. A failure only
- * warns: the artifact removal below still goes through.
+ * Canonical session-log basenames across every format generation and
+ * compression mode: `session.jsonl`, `session.jsonl.zstd`, `session.v3.jsonl`,
+ * `session.v3.jsonl.zstd` (mirror of `session-format/src/filename.ts:5` plus
+ * the jsonl compression suffix).
+ */
+const CANONICAL_LOG_BASENAME = /^session(?:\.v[1-9][0-9]*)?\.jsonl(?:\.zstd)?$/
+
+/**
+ * Encode a session id as the single path segment the jsonl backend uses for a
+ * session directory (mirror of `session-persistence-jsonl/src/format.ts:198`).
+ * Safe code units stay literal; every other unit becomes `~XXXX`.
+ */
+export function encodeSessionSegment(raw: string): string {
+  if (raw === '.') return '~002E'
+  if (raw === '..') return '~002E~002E'
+  let out = ''
+  for (let index = 0; index < raw.length; index += 1) {
+    const code = raw.charCodeAt(index)
+    const char = String.fromCharCode(code)
+    if (char !== '~' && /^[A-Za-z0-9._-]$/.test(char)) out += char
+    else out += `~${code.toString(16).toUpperCase().padStart(4, '0')}`
+  }
+  return out
+}
+
+/**
+ * Validate one resolved artifact path before removing anything.
+ *
+ * The harness stores each session as `<root>/<project>/<encoded-id>/<log>` with
+ * a GENERATION-ADDRESSED log name (`session.v3.jsonl.zstd`), so a check written
+ * against `session.jsonl` inside a `session-<id>` directory rejects every real
+ * session — which is how the previous revision turned permanent delete into a
+ * guaranteed `unsafe-path` failure.
+ *
+ * @param location - the backend's own resolution for this session.
+ * @param sessionId - the session the path must belong to.
+ * @returns the session directory that may be removed.
+ * @throws {ArchiveApiError} when the path is not a canonical session artifact.
+ */
+export function assertSafeSessionArtifact(location: SessionLocationLike, sessionId: string): string {
+  const file = basename(location.path)
+  const dir = dirname(location.path)
+  const dirName = basename(dir)
+  if (!CANONICAL_LOG_BASENAME.test(file)) {
+    throw new ArchiveApiError('unsafe-path', `refusing to delete a non-session artifact (${file})`)
+  }
+  if (dirName !== sessionId && dirName !== encodeSessionSegment(sessionId)) {
+    throw new ArchiveApiError('unsafe-path', 'the resolved session directory does not belong to this session')
+  }
+  if (dir === dirname(dir)) {
+    throw new ArchiveApiError('unsafe-path', 'the resolved artifact path has no session directory')
+  }
+  return dir
+}
+
+/**
+ * Retire an IDLE live session from the in-memory store, so deleting its
+ * artifact cannot be undone by a later flush from the leftover object.
+ * `session/disposed` lets the persistence coordinator drain and release its
+ * per-id state. A failure only warns: the artifact removal below still runs.
  */
 async function detachIdleLiveSession(ctx: HostContext, sessions: unknown, sessionId: string): Promise<void> {
-  const store = sessions as { store?: Map<string, unknown>; detachEntered?(entry: unknown): void }
   try {
-    const entry = store.store?.get(sessionId)
-    if (entry === undefined || store.detachEntered === undefined) return
-    if ((entry as { id?: string })?.id !== sessionId) return
-    store.detachEntered(entry)
+    const internals = sessions as SessionStoreInternalsLike
+    const entry = internals.store?.get(sessionId)
+    if (entry === undefined) return
+    if ((entry as { id?: unknown }).id !== sessionId) return
+    // The entry's own public capability first; the store's private method only
+    // as a fallback, since a future harness may hide it behind `#`-privacy.
+    const detach = (entry as { detach?: () => void }).detach
+    if (typeof detach === 'function') {
+      detach()
+      return
+    }
+    if (typeof internals.detachEntered === 'function') {
+      internals.detachEntered(entry)
+      return
+    }
+    ctx.logger.warn(`[dsh-session-admin] no detach path for idle live session ${sessionId}; deleting its artifact only`)
   } catch (error) {
     ctx.logger.warn(`[dsh-session-admin] failed to detach idle live session ${sessionId}: ${String(error)}`)
   }
 }
 
 /**
- * Permanently delete one archived session, mirroring the ordering
- * dsh-chat-manager validates:
+ * Permanently delete one archived session:
  *  1. refuse a session whose agent is RUNNING; retire an idle live session,
  *  2. remove the durable artifact (fail loud — nothing else changed yet),
  *  3. prune the workspace accounts (best-effort; missing headers self-heal),
@@ -431,7 +713,7 @@ export async function deleteArchived(ctx: HostContext, sessionId: string): Promi
   const sessions = ctx.get('sessions') as SessionStoreLike | undefined
   const live = sessions?.get(sessionId)
   if (live !== undefined) {
-    if (sessionHasOpenTurn(live)) {
+    if (sessionHasOpenTurn(live, turnBoundaryOf(ctx, live))) {
       throw new ArchiveApiError('session-active', 'this session is currently running — wait for it to finish before deleting')
     }
     await detachIdleLiveSession(ctx, sessions, sessionId)
@@ -440,34 +722,27 @@ export async function deleteArchived(ctx: HostContext, sessionId: string): Promi
     // pending events, so this is a short no-op pause).
     await new Promise(resolve => setTimeout(resolve, 60))
   }
-  const persistence = ctx.get('sessionPersistence') as {
-    list(signal?: AbortSignal): Promise<SessionHeaderLike[]>
-    locate(meta: SessionHeaderLike): { kind: string; path: string } | undefined
-  } | undefined
-  if (persistence !== undefined) {
-    const headers = await persistence.list()
-    const meta = headers.find(header => String(header.id) === sessionId)
-    if (meta !== undefined) {
-      const location = persistence.locate(meta)
-      if (location === undefined) {
-        throw new ArchiveApiError('unsupported-backend', 'the active session backend exposes no per-session artifact to delete')
-      }
-      if (location.kind === 'jsonl') {
-        // Sanity: only remove a session-owned directory holding the fixed
-        // transcript filename — never an arbitrary path.
-        const dir = dirname(location.path)
-        const dirName = basename(dir)
-        const fileName = basename(location.path)
-        if (!dirName.startsWith('session-') || !/^session\.jsonl(\.zstd)?$/.test(fileName)) {
-          throw new ArchiveApiError('unsafe-path', 'the resolved artifact path failed safety checks; refusing to delete')
-        }
-        await rm(dir, { recursive: true, force: true })
-      } else {
-        throw new ArchiveApiError('unsupported-backend', `deleting ${location.kind} artifacts is not supported`)
-      }
+
+  const persistence = ctx.get('sessionPersistence') as SessionPersistenceLike | undefined
+  const meta = (await loadPersistedHeaders(ctx, persistence)).get(sessionId)
+  if (meta !== undefined) {
+    if (typeof persistence?.locate !== 'function') {
+      throw new ArchiveApiError(
+        'unavailable',
+        'this session backend exposes no per-session artifact path; permanent deletion is unavailable',
+      )
     }
-    // Not persisted (e.g. a zero-event blank session): nothing on disk to remove.
+    const location = persistence.locate(meta)
+    if (location === undefined) {
+      throw new ArchiveApiError('unsupported-backend', 'the active session backend exposes no per-session artifact to delete')
+    }
+    if (location.kind === 'jsonl') {
+      await rm(assertSafeSessionArtifact(location, sessionId), { recursive: true, force: true })
+    } else {
+      throw new ArchiveApiError('unsupported-backend', `deleting ${location.kind} artifacts is not supported`)
+    }
   }
+  // Not persisted (e.g. a zero-event blank session): nothing on disk to remove.
 
   // Workspace accounting: detach the session from every workspace account
   // (the registry's sanctioned write path). Best-effort: a failure only
@@ -493,8 +768,19 @@ export async function deleteArchived(ctx: HostContext, sessionId: string): Promi
   }
 
   // Archive-set removal LAST: every fallible step above has succeeded.
-  await unarchiveSession(ctx, sessionId)
+  await removeFromArchiveSet(ctx, sessionId)
   return listArchived(ctx)
+}
+
+/* ── dispatch ──────────────────────────────────────────────────────────── */
+
+/** Read one required string field from a request payload. */
+function requireSessionId(payload: Record<string, unknown>): string {
+  const sessionId = payload.sessionId
+  if (typeof sessionId !== 'string' || sessionId === '') {
+    throw new ArchiveApiError('bad-request', 'sessionId is required')
+  }
+  return sessionId
 }
 
 /** Route one method call through the API table. */
@@ -504,25 +790,18 @@ export async function callApi(ctx: HostContext, method: string, payload: Record<
       return { ok: true, value: { items: await listArchived(ctx) } }
     }
     if (method === 'read') {
-      const sessionId = payload.sessionId
-      if (typeof sessionId !== 'string' || sessionId === '') throw new ArchiveApiError('bad-request', 'sessionId is required')
-      return { ok: true, value: await readTranscript(ctx, sessionId) }
+      return { ok: true, value: await readTranscript(ctx, requireSessionId(payload)) }
     }
     if (method === 'restore') {
-      const sessionId = payload.sessionId
-      if (typeof sessionId !== 'string' || sessionId === '') throw new ArchiveApiError('bad-request', 'sessionId is required')
-      return { ok: true, value: { items: await restoreArchived(ctx, sessionId) } }
+      return { ok: true, value: { items: await restoreArchived(ctx, requireSessionId(payload)) } }
     }
     if (method === 'export') {
-      const sessionId = payload.sessionId
-      if (typeof sessionId !== 'string' || sessionId === '') throw new ArchiveApiError('bad-request', 'sessionId is required')
+      const sessionId = requireSessionId(payload)
       const format = payload.format === 'jsonl' ? 'jsonl' : 'markdown'
-      return { ok: true, value: await exportSession(ctx, sessionId, format) }
+      return { ok: true, value: await exportSession(ctx, sessionId, format, payload.locale) }
     }
     if (method === 'delete') {
-      const sessionId = payload.sessionId
-      if (typeof sessionId !== 'string' || sessionId === '') throw new ArchiveApiError('bad-request', 'sessionId is required')
-      return { ok: true, value: { items: await deleteArchived(ctx, sessionId) } }
+      return { ok: true, value: { items: await deleteArchived(ctx, requireSessionId(payload)) } }
     }
     throw new ArchiveApiError('not-found', `unknown session-manager API method "${method}"`)
   } catch (error) {

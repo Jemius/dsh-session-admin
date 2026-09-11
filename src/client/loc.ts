@@ -5,6 +5,11 @@
  * it — the Host-backed `locale.preference` wins over the browser language and
  * switches live. The dictionaries are also registered into the DSH locale
  * registry under LOCALE_NS.
+ *
+ * Every user-visible string goes through here, including role labels and count
+ * text: an earlier revision read `navigator.language` for those, so switching
+ * the DSH language left the role labels in the browser's language and produced
+ * mixed copy in one dialog.
  */
 
 /** The zh dictionary. */
@@ -16,23 +21,24 @@ export const zh = {
   emptyDesc: '删除会话时，会话会先归档到这里，之后仍可查看或永久删除。',
   refresh: '刷新',
   loading: '加载中…',
-  loadError: '加载失败',
   retry: '重试',
   // rows
   running: '运行中',
+  sessionCount: '{n} 个会话',
   view: '查看',
   delete: '永久删除',
   deleted: '已永久删除',
   // viewer
   viewerTitle: '会话记录',
   viewerTruncated: '内容较长，仅显示最近的 {n} 条消息',
+  roleUser: '用户',
+  roleAssistant: '助手',
+  messageCount: '{n} 条消息',
   toolCall: '调用工具',
   toolResult: '工具结果',
   toolError: '失败',
   close: '关闭',
   restore: '恢复',
-  restoreConfirmTitle: '恢复会话',
-  restoreConfirmDesc: '将把「{name}」恢复到原工作区位置，从已归档列表中移出。',
   restoredToast: '会话已恢复',
   restoreFailed: '恢复失败',
   export: '导出',
@@ -67,21 +73,22 @@ export const en: typeof zh = {
   emptyDesc: 'When you delete a chat it is archived here first; you can still view or permanently delete it.',
   refresh: 'Refresh',
   loading: 'Loading…',
-  loadError: 'Failed to load',
   retry: 'Retry',
   running: 'Running',
+  sessionCount: '{n} chats',
   view: 'View',
   delete: 'Delete permanently',
   deleted: 'Deleted permanently',
   viewerTitle: 'Transcript',
   viewerTruncated: 'Long transcript — showing the latest {n} messages only',
+  roleUser: 'User',
+  roleAssistant: 'Assistant',
+  messageCount: '{n} messages',
   toolCall: 'Call tool',
   toolResult: 'Tool result',
   toolError: 'error',
   close: 'Close',
   restore: 'Restore',
-  restoreConfirmTitle: 'Restore chat',
-  restoreConfirmDesc: 'Move "{name}" back to its original workspace position and out of the archive.',
   restoredToast: 'Chat restored',
   restoreFailed: 'Restore failed',
   export: 'Export',
@@ -116,19 +123,17 @@ export function attachLocale(service: { getSnapshot(): { active: string } } | un
   localeService = service
 }
 
-/** The active locale id ('zh' | 'en'). */
-function activeLocale(): string {
+/** The active locale id ('zh' | 'en'), browser language only as a fallback. */
+export function activeLocale(): string {
   return localeService?.getSnapshot().active
-    ?? (typeof navigator !== 'undefined' ? navigator.language : '')
-    ?? 'en'
+    ?? (typeof navigator === 'undefined' ? 'en' : navigator.language)
 }
 
 export type CopyKey = keyof typeof zh
 
 /** Translate a copy key; `{name}` placeholders interpolate from `params`. */
 export function t(key: CopyKey, params?: Record<string, string | number>): string {
-  const dict = activeLocale().toLowerCase().startsWith('zh') ? zh : en
-  let text = dict[key]
+  let text = (isZh() ? zh : en)[key]
   if (params !== undefined) {
     for (const [name, value] of Object.entries(params)) {
       text = text.replaceAll(`{${name}}`, String(value))
@@ -137,7 +142,11 @@ export function t(key: CopyKey, params?: Record<string, string | number>): strin
   return text
 }
 
-/** Whether the active locale is Chinese. */
+/**
+ * Whether the active locale is Chinese — the single language test every
+ * component must use, so copy never mixes two locale sources.
+ * @returns true when the active locale id starts with `zh`.
+ */
 export function isZh(): boolean {
   return activeLocale().toLowerCase().startsWith('zh')
 }

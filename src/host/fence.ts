@@ -1,15 +1,31 @@
 /**
  * Browser-trust fence for the /session-manager routes, behaviorally identical
- * to the /api gateway's fence (and to dsh-better-sidebar's copy of it):
- * Host-header loopback or a configured trusted authority passes; cross-site
- * browser markers refuse. This is a DNS-rebinding / cross-site defense, not
- * authentication. The plugin copies the small helper instead of depending on
- * package internals.
+ * to the connection layer's fence (`packages/client/connection/src/api-request-trust.ts`,
+ * re-exported through the /api gateway): Host-header loopback or a configured
+ * trusted authority passes; cross-site browser markers refuse. This is a
+ * DNS-rebinding / cross-site defense, not authentication. The ~50-line helper
+ * is copied rather than imported because the node half of that package is not
+ * part of this plugin's peer surface.
+ *
+ * Header access accepts BOTH shapes the runtime can hand a route handler: a
+ * plain node header bag (`req.headers`) and a `Headers`-like object with
+ * `get()`. The in-box helper does the same, so the two stay equivalent.
  */
 import type { HttpRequestLike } from './types.ts'
 
+/** The only request face the fence reads (a route handler's request qualifies). */
+export interface TrustRequestLike {
+  headers: HttpRequestLike['headers']
+}
+
+/** Read one header from a node header bag or a `Headers`-like object. */
 function header(headers: HttpRequestLike['headers'], name: string): string | undefined {
-  const value = headers[name]
+  const bag = headers as unknown as { get?: (name: string) => string | null } & Record<string, unknown>
+  if (typeof bag.get === 'function') {
+    const value = bag.get(name)
+    return typeof value === 'string' ? value : undefined
+  }
+  const value = bag[name]
   return typeof value === 'string' ? value : undefined
 }
 
@@ -54,9 +70,9 @@ function isTrustedAuthority(hostUrl: URL, trustedHosts: readonly string[]): bool
  * @param trustedHosts - non-loopback authorities this deployment serves.
  * @returns true when the Host is ours (loopback or trusted) and browser markers are same-origin.
  */
-export function isTrustedApiRequest(request: HttpRequestLike, trustedHosts: readonly string[]): boolean {
+export function isTrustedApiRequest(request: TrustRequestLike, trustedHosts: readonly string[]): boolean {
   const host = header(request.headers, 'host')
-  if (host === undefined) return false
+  if (host === undefined || host === '') return false
   const hostUrl = parseAuthority(host)
   if (hostUrl === undefined) return false
   if (!isLoopbackHostname(hostUrl.hostname) && !isTrustedAuthority(hostUrl, trustedHosts)) return false

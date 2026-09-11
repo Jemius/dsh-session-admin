@@ -4,14 +4,17 @@
  * - contributes the "已归档的聊天 / Archived chats" page to the Settings
  *   shell through the `settings.section` slot,
  * - adds the per-session Delete button to the conversation header through the
- *   `conversation.session.header.actions` slot.
+ *   `conversation.session.header.actions` slot,
+ * - contributes the plugin's transient-banner queue to the frame's floating
+ *   layer through the `shell.overlay` slot.
  *
- * Both registrations ride `ctx.slots.inject()` so they wait for the declaring
+ * Every registration rides `ctx.slots.inject()` so it waits for the declaring
  * shell entries instead of assuming activation order — the documented
- * third-party discipline (same as dsh-better-sidebar). No DOM interception,
- * no service replacement: nothing here can conflict with other plugins.
+ * third-party discipline. No DOM interception, no service replacement: nothing
+ * here can conflict with other plugins.
  */
 import { ArchivedSection, HeaderDeleteAction, bindWorkspaces } from './ui.tsx'
+import { ToastStack } from './toast.tsx'
 import { LOCALE_NS, attachLocale, t, zh, en } from './loc.ts'
 
 /** The style tag id for the plugin-owned CSS (the loader inventories it per-module). */
@@ -95,4 +98,17 @@ export function apply(ctx: ClientContext): void {
     registrant: 'dsh-session-admin',
     inject: () => ({}),
   }, HeaderDeleteAction))
+
+  // The plugin's banner queue, in the frame's floating layer. The layer is
+  // click-through and `Toast` portals itself to the body, so this seat owns
+  // React LIFECYCLE only: a plugin reload unmounts the queue instead of
+  // leaking detached roots. A composition without this seat keeps working
+  // through the queue's own fallback.
+  ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+    name: 'shell.overlay',
+    id: 'session-manager-toasts',
+    order: 60,
+    registrant: 'dsh-session-admin',
+    inject: () => ({}),
+  }, ToastStack))
 }

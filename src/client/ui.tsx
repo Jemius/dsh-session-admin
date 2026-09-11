@@ -1,61 +1,37 @@
 /**
  * The session-manager UI: the Archived chats settings section, its
  * transcript viewer modal, and the conversation-header Delete button.
- * Pure React over @deepseek-ai/dsh-client-ui-primitives; all copy goes
- * through the plugin locale seat; all class names carry the `dsm-` prefix.
+ * Pure React over @deepseek-ai/dsh-client-ui-primitives; ALL copy goes through
+ * the plugin locale seat (one language source: `t()` / `isZh()`), and all class
+ * names carry the `dsm-` prefix.
  */
 import { useEffect, useState } from 'react'
-import { createRoot } from 'react-dom/client'
-import { Button, IconTrashOutline16, IconNewChatOutline16, IconRefreshOutline16, IconCloseOutline16, Modal, Toast } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconTrashOutline16, IconNewChatOutline16, IconRefreshOutline16, IconCloseOutline16, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { api, downloadText, ArchiveApiError, type ArchivedChatItem, type TranscriptValue } from './api.ts'
-import { relativeTime, t } from './loc.ts'
+import { activeLocale, isZh, relativeTime, t } from './loc.ts'
+import { showToast } from './toast.tsx'
 import css from './styles.module.css'
 
 /** Map a host error code to localized copy (raw message as fallback). */
 function describeError(error: unknown): string {
   if (error instanceof ArchiveApiError) {
-    if (error.code === 'session-active') return isZhCopy() ? '该会话正在运行中，请等待其完成后再试' : 'This chat is currently running — try again after it finishes'
-    if (error.code === 'not-archived') return isZhCopy() ? '该会话不在归档列表中' : 'This chat is not in the archive'
-    if (error.code === 'not-found') return isZhCopy() ? '接口不存在' : 'Unknown API method'
-    if (error.code === 'forbidden') return isZhCopy() ? '请求被拒绝' : 'Request refused'
-    if (error.code === 'network') return isZhCopy() ? '网络错误' : 'Network error'
-    if (error.code === 'unsupported-backend' || error.code === 'unsafe-path' || error.code === 'unavailable') return error.message
+    if (error.code === 'session-active') return isZh() ? '该会话正在运行中，请等待其完成后再试' : 'This chat is currently running — try again after it finishes'
+    if (error.code === 'not-archived') return isZh() ? '该会话不在归档列表中' : 'This chat is not in the archive'
+    if (error.code === 'not-found') return isZh() ? '接口不存在' : 'Unknown API method'
+    if (error.code === 'forbidden') return isZh() ? '请求被拒绝' : 'Request refused'
+    if (error.code === 'network') return isZh() ? '网络错误' : 'Network error'
+    if (error.code === 'too-large') return isZh() ? '请求体过大' : 'Request body too large'
+    // Backend-shaped failures already carry an operator-readable message.
+    if (error.code === 'unsupported-backend' || error.code === 'unsafe-path' || error.code === 'unavailable' || error.code === 'conflict') return error.message
   }
   return error instanceof Error ? error.message : String(error)
 }
 
-/** Localize without importing the active-locale plumbing into components. */
-function isZhCopy(): boolean {
-  return (typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('zh'))
-}
-
-/**
- * Show a transient toast that OUTLIVES the calling component. Each show
- * mounts its own React root on a body portal and tears it down when the
- * Toast completes — a session-scoped caller (the header delete button) is
- * unmounted by the runtime when its session clears, so component-held toast
- * state would die with it.
- */
-function showToast(text: string): void {
-  if (typeof document === 'undefined') return
-  const host = document.createElement('div')
-  host.setAttribute('data-dsm-toast', '')
-  document.body.appendChild(host)
-  const root = createRoot(host)
-  const cleanup = (): void => {
-    try {
-      root.unmount()
-    } catch {
-      // Root already unmounted (double onDone) — the removal below is enough.
-    }
-    host.remove()
-  }
-  root.render(<Toast text={text} onDone={cleanup} />)
-}
-
-/** Relative time plus the host-local date. */
-function timeLabel(epochMs: number): string {
-  return relativeTime(epochMs)
+/** The localized role label of one transcript row. */
+function roleLabel(message: TranscriptValue['messages'][number]): string {
+  if (message.kind === 'user') return t('roleUser')
+  if (message.kind === 'assistant') return t('roleAssistant')
+  return `${t('toolResult')}${message.toolName !== undefined ? ` · ${message.toolName}` : ''}${message.isError === true ? ` · ${t('toolError')}` : ''}`
 }
 
 /* ── Transcript viewer ─────────────────────────────────────────────────── */
@@ -97,7 +73,7 @@ function TranscriptModal(props: {
   const doExport = (format: 'markdown' | 'jsonl'): void => {
     if (busy) return
     setBusy(true)
-    api.export(props.sessionId, format).then(
+    api.export(props.sessionId, format, activeLocale()).then(
       (result) => {
         setBusy(false)
         downloadText(result)
@@ -131,23 +107,21 @@ function TranscriptModal(props: {
         {value !== null && (
           <>
             <div className={css.dsmViewerMeta}>
-              <span>{timeLabel(value.createdAt)}</span>
-              <span>{value.messages.length} {isZhCopy() ? '条消息' : 'messages'}</span>
+              <span>{relativeTime(value.createdAt)}</span>
+              <span>{t('messageCount', { n: value.messages.length })}</span>
             </div>
             {value.truncated && <div className={css.dsmViewerNote}>{t('viewerTruncated', { n: value.messages.length })}</div>}
             <div className={css.dsmViewer}>
               {value.messages.map(message => (
                 <div key={message.seq} className={`${css.dsmMsg} ${message.kind === 'user' ? css.dsmMsgUser : message.kind === 'assistant' ? css.dsmMsgAssistant : css.dsmMsgTool}`}>
-                  <span className={css.dsmRole}>
-                    {message.kind === 'user' ? (isZhCopy() ? '用户' : 'User') : message.kind === 'assistant' ? (isZhCopy() ? '助手' : 'Assistant') : `${t('toolResult')}${message.toolName !== undefined ? ` · ${message.toolName}` : ''}${message.isError === true ? ` · ${t('toolError')}` : ''}`}
-                  </span>
+                  <span className={css.dsmRole}>{roleLabel(message)}</span>
                   {message.toolCalls !== undefined && message.toolCalls.length > 0 && (
                     <div className={css.dsmToolCalls}>
-                      {message.toolCalls.map((call, index) => (
+                      {message.toolCalls.map((toolCall, index) => (
                         <span key={index} className={css.dsmToolCall}>
                           <span>{t('toolCall')}</span>
-                          <span className={css.dsmToolCallName}>{call.name}</span>
-                          {call.inputText !== '' && <span className={css.dsmToolCallInput}>{call.inputText}</span>}
+                          <span className={css.dsmToolCallName}>{toolCall.name}</span>
+                          {toolCall.inputText !== '' && <span className={css.dsmToolCallInput}>{toolCall.inputText}</span>}
                         </span>
                       ))}
                     </div>
@@ -183,7 +157,7 @@ function ArchivedSection(props: { close: () => void }) {
     setError(null)
     api.list().then(
       (result) => { setItems(result.items) },
-      (reason: unknown) => { setError(describeError(reason)); setItems(items => items ?? []) },
+      (reason: unknown) => { setError(describeError(reason)); setItems(current => current ?? []) },
     )
   }
 
@@ -212,7 +186,7 @@ function ArchivedSection(props: { close: () => void }) {
       <p className={css.dsmIntro}>{t('intro')}</p>
       <div className={css.dsmToolbar}>
         <span className={css.dsmCount}>
-          {items === null ? '' : isZhCopy() ? `${items.length} 个会话` : `${items.length} chats`}
+          {items === null ? '' : t('sessionCount', { n: items.length })}
         </span>
         <Button variant="ghost" size="sm" icon={<IconRefreshOutline16 size={14} />} onClick={load}>{t('refresh')}</Button>
       </div>
@@ -233,7 +207,7 @@ function ArchivedSection(props: { close: () => void }) {
               <div className={css.dsmRowMain}>
                 <span className={css.dsmTitle}>{item.displayTitle}</span>
                 <span className={css.dsmMeta}>
-                  <span>{timeLabel(item.createdAt)}</span>
+                  <span>{relativeTime(item.createdAt)}</span>
                   {item.cwd !== null && <span className={css.dsmCwd} title={item.cwd}>{item.cwd}</span>}
                   {item.live && <span className={css.dsmLive}>{t('running')}</span>}
                 </span>
@@ -346,5 +320,5 @@ export function bindWorkspaces(workspaces: { archiveSession(sessionId: string): 
   workspacesRef = workspaces
 }
 
-/** Export the two slot components. */
+/** Export the slot components. */
 export { ArchivedSection, HeaderDeleteAction }

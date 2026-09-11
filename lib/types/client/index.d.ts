@@ -1,6 +1,6 @@
 /**
- * Client half of dsh-session-admin: the Archived chats settings section
- * and the conversation-header Delete button.
+ * Client half of dsh-session-admin: the Archived chats settings section, the
+ * conversation-header Delete button, and the overlay-resident toast queue.
  */
 export declare const inject: string[]
 /** Structural client context face the plugin reads. */
@@ -26,5 +26,5 @@ export interface ClientContext {
   }
   effect(fn: () => void | (() => void), label?: string): void
 }
-/** Register dictionaries, the settings section, and the header action. */
+/** Register dictionaries, the settings section, the header action, and the toast seat. */
 export declare function apply(ctx: ClientContext): void

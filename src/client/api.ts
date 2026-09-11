@@ -84,8 +84,9 @@ export const api = {
     call<TranscriptValue>('read', { sessionId }, signal),
   restore: (sessionId: string, signal?: AbortSignal) =>
     call<{ items: ArchivedChatItem[] }>('restore', { sessionId }, signal),
-  export: (sessionId: string, format: 'markdown' | 'jsonl', signal?: AbortSignal) =>
-    call<ExportValue>('export', { sessionId, format }, signal),
+  /** The active locale travels with the export so headings match the UI copy. */
+  export: (sessionId: string, format: 'markdown' | 'jsonl', locale: string, signal?: AbortSignal) =>
+    call<ExportValue>('export', { sessionId, format, locale }, signal),
   delete: (sessionId: string, signal?: AbortSignal) =>
     call<{ items: ArchivedChatItem[] }>('delete', { sessionId }, signal),
 }

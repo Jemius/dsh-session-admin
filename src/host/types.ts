@@ -5,6 +5,15 @@
  * reach this Context — the mirrors below restate only the exact runtime
  * shapes this plugin touches (the same discipline dsh-better-sidebar uses).
  * This file stays free of React/browser types; it is host-only.
+ *
+ * COMPATIBILITY DISCIPLINE. These mirrors are the plugin's only compile-time
+ * guard against a drifting harness, so each one names the revision it was
+ * verified against AND how a change is absorbed. Every seam below is read
+ * through a shape adapter (see `api.ts`) instead of property access on an
+ * assumed shape, because a wrong assumption here fails silently at runtime —
+ * the 0.2.0 rewrite fixed exactly that class of bug: `sessionPersistence.list()`
+ * had moved from `SessionHeader[]` to `{ header, revision }[]` snapshots and the
+ * archive view silently emptied.
  */
 
 /** The request face route handlers see (structural subset of node:http). */
@@ -52,6 +61,18 @@ export interface SessionHeaderLike {
   agentPreset?: string
 }
 
+/**
+ * One `sessionPersistence.list()` row. The harness moved from bare headers to
+ * snapshots (`packages/session/session-persistence/src/index.ts:50`), so the
+ * reader accepts EITHER a `{ header }` wrapper or a bare header; `revision` and
+ * `sizeBytes` are ignored.
+ */
+export interface SessionPersistenceEntryLike {
+  header?: SessionHeaderLike
+  revision?: unknown
+  sizeBytes?: number
+}
+
 /** One workspace entity face (session account + detach). */
 export interface WorkspaceEntityLike {
   id: string
@@ -60,11 +81,13 @@ export interface WorkspaceEntityLike {
 }
 
 /**
- * The workspace registry face (archive set + membership). `requireState` /
- * `setState` are the registry's own public state methods (the same path the
- * stock `archiveSession` uses), so mutating the archive set here keeps the
- * in-memory registry and the durable workspace domain in sync — the domain
- * write fans the `host/archived-sessions-changed` frame to every browser.
+ * The workspace registry face (archive set + membership).
+ *
+ * `archiveSession` is the registry's public archive entry point. `requireState`
+ * / `setState` are TS-`private` members that remain reachable at runtime; they
+ * are the only write path available for UNARCHIVING (the harness ships no
+ * `unarchiveSession`), and `api.ts` compensates by serializing its own
+ * read-modify-write and verifying the committed result.
  */
 export interface WorkspaceRegistryLike {
   readonly archivedSessionIds: readonly string[]
@@ -79,10 +102,16 @@ export interface StorageDomainLike {
   get(domain: string): { table(name: string): { delete(key: string): Promise<void> | void } | undefined } | undefined
 }
 
-/** The session persistence seam face (list + artifact location). */
+/**
+ * The session persistence seam face. `locate` is NOT part of the public
+ * `SessionPersistence` abstract class — the jsonl backend declares it
+ * `private` (`session-persistence-jsonl/src/index.ts:293`). It is therefore an
+ * OPTIONAL capability: when absent, permanent deletion refuses loudly instead
+ * of guessing a path.
+ */
 export interface SessionPersistenceLike {
-  list(signal?: AbortSignal): Promise<SessionHeaderLike[]>
-  locate(meta: SessionHeaderLike): SessionLocationLike | undefined
+  list(signal?: AbortSignal): Promise<readonly unknown[]>
+  locate?(meta: SessionHeaderLike): SessionLocationLike | undefined
 }
 
 /** One per-session artifact target (mirror of SessionLocation). */
@@ -91,24 +120,54 @@ export interface SessionLocationLike {
   path: string
 }
 
-/** The live session store face (live lookup + the append-only event log). */
+/**
+ * The live session store face. `get` returns a live `Session`; turn state is
+ * read through the PUBLIC `snapshotEvents()` (the class has no `events`
+ * member — `core/session/src/index.ts:446`).
+ */
 export interface SessionStoreLike {
-  get(id: string): { header: SessionHeaderLike; events?: readonly { type: string }[] } | undefined
-  /** Internal store map + detach primitive (used defensively to retire idle live sessions). */
+  get(id: string): LiveSessionLike | undefined
+}
+
+/** One live session's public face, as far as this plugin may assume. */
+export interface LiveSessionLike {
+  header: SessionHeaderLike
+  /** Public immutable log snapshot (`Session.snapshotEvents`). */
+  snapshotEvents?(): readonly { type: string }[]
+  /** Tolerated alternates, so a renamed accessor degrades instead of lying. */
+  events?: readonly { type: string }[]
+}
+
+/**
+ * The store internals used to retire an IDLE live session. Both are TS-private
+ * on the harness side; `detachEntered` is only a fallback because the entry
+ * itself exposes a public `detach()` (`core/session/src/index.ts:1044`).
+ */
+export interface SessionStoreInternalsLike {
   store?: Map<string, unknown>
   detachEntered?(entry: unknown): void
 }
 
 /** Latest-folded session title snapshot (mirror of SessionTitleSnapshot). */
 export interface SessionTitleSnapshotLike {
+  /** The folded title text. */
   title: string
   seq?: number
   time?: number
+  eventSeq?: number
+  updatedAt?: number
 }
+
+/** One ordered batch title observation result (mirror of SessionTitleObservationResult). */
+export type TitleObservationResultLike =
+  | { sessionId: string; status: 'fulfilled'; value: { session: SessionHeaderLike; title?: SessionTitleSnapshotLike } }
+  | { sessionId: string; status: 'rejected'; reason: unknown }
 
 /** The session query engine face: titles, surface, and the raw log for export. */
 export interface SessionQueryLike {
   readTitle(sessionId: string, signal?: AbortSignal): Promise<SessionTitleSnapshotLike | undefined>
+  /** Batch title fold — one corpus observation for every requested id. */
+  readTitleSnapshots?(sessionIds: readonly string[], signal?: AbortSignal): Promise<TitleObservationResultLike[]>
   readSurface(sessionId: string): Promise<SessionSurfaceLike>
   readSession(sessionId: string): Promise<{ session: SessionHeaderLike; events: SurfaceEventLike[] }>
 }
@@ -182,4 +241,14 @@ export interface ExportValue {
   filename: string
   contentType: string
   content: string
+}
+
+/** Export copy, selected by the locale the client reports. */
+export interface ExportCopy {
+  user: string
+  assistant: string
+  toolCall: string
+  toolResult: string
+  toolError: string
+  noOutput: string
 }
