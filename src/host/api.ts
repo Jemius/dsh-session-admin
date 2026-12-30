@@ -563,7 +563,7 @@ export async function exportSession(
       try {
         lines.push(JSON.stringify(event))
       } catch {
-        lines.push(JSON.stringify({ type: event.type, seq: event.seq, time: event.time, data: null }))
+        throw new ArchiveApiError('export-failed', 'a session event could not be serialized without loss')
       }
     }
     return {
