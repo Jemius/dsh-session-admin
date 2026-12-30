@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   ArchiveApiError,
   assertSafeSessionArtifact,
+  callApi,
   deleteArchived,
   encodeSessionSegment,
   exportCopyFor,
@@ -353,6 +354,31 @@ describe('transcriptMessageOf', () => {
 
   it('ignores boundary events', () => {
     expect(transcriptMessageOf({ type: 'turn/start', seq: 0, time: 0, data: {} }, callNames)).toBeUndefined()
+  })
+})
+
+describe('JSONL export', () => {
+  function exportEvents(events: unknown[]) {
+    const { ctx } = fakeHost({
+      registry: fakeRegistry(['s1']),
+      services: { sessionQuery: batchQuery({}, events) },
+    })
+    return callApi(ctx, 'export', { sessionId: 's1', format: 'jsonl' })
+  }
+
+  const first = { type: 'user/message', seq: 1, time: 10, data: { content: 'first\nline' } }
+
+  it('reports an error instead of replacing an unserializable event payload with null', async () => {
+    const result = await exportEvents([first, { type: 'tool/result', seq: 2, time: 20, data: { value: 1n } }])
+    expect(result).toMatchObject({ ok: false, error: { code: 'export-failed' } })
+  })
+
+  it('preserves every serializable event in order, including null payloads', async () => {
+    const events = [first, { type: 'turn/end', seq: 2, time: 20, data: null }]
+    expect(await exportEvents(events)).toMatchObject({
+      ok: true,
+      value: { content: events.map(event => JSON.stringify(event)).join('\n') },
+    })
   })
 })
 
